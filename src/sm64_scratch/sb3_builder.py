@@ -7,7 +7,6 @@ from pathlib import Path
 from PIL import Image
 BASE_NOTICE_BLOCK_IDS = {'notice_greenflag', 'notice_switchbackdrop'}
 
-
 def _write_project(target, item, payload):
     """Write project.json without recompressing the very large JSON blob.
 
@@ -27,6 +26,7 @@ def sha(data: bytes) -> str:
 
 def _audio_sound_entry(name: str, data: bytes) -> dict:
     """Create the compact Scratch sound record for a generated WAV."""
+    # Scratch requires a 32-char MD5 digest for media assetId/md5ext (not SHA-256).
     digest = hashlib.md5(data).hexdigest()
     with wave.open(BytesIO(data), 'rb') as wav:
         rate = wav.getframerate()
@@ -64,6 +64,7 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
             stage['sounds'].append(entry)
             records[key] = (entry, data, report)
         blocks = stage.setdefault('blocks', {})
+        # Remove generated trees, reconnecting any existing backdrop chain.
         generated = {k for k in blocks if k.startswith('v13_audio_')}
         for key, block in blocks.items():
             if key in generated: continue
@@ -146,6 +147,9 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
             'OPERAND1':[2,eq('TitleIntro.Active',1)], 'OPERAND2':[2,eq('Audio.TitleEnding',0)]})],
                                        'SUBSTACK':[2,play('hello_voice')]})
         append_after(hat('titleintro_bc_head','TITLE INTRO HEAD',760,240), [wait(20/30),greeting])
+        # The exit cue belongs to the start of the fade, before gameplay
+        # initialization. Independent receive scripts do not wait behind the
+        # Stage's heavy world-building chain.
         fade = hat('v23_bc_title_exit_fade', 'TITLE INTRO EXIT FADE', 760, 360)
         append_after(fade, [setvar('Audio.TitleEnding', [1, [4, '1']]),
                             make('sound_stopallsounds'), play('start_star')])
@@ -157,6 +161,7 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
             'SUBSTACK':[2,play('title_music_loop',wait=True)]})
         append_after(music,[play('title_music_intro',wait=True),repeat])
 
+        # Play interaction sounds on state edges, once per action.
         monitor = hat('titleintro_bc_head','TITLE INTRO HEAD',1040,180)
         body = []
         for current, previous, event, enter in (
@@ -174,6 +179,7 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
                                            'SUBSTACK':[2,link(body)]})
         append_after(monitor,[setvar('Audio.PreviousHand',[1,[4,'0']]),
                               setvar('Audio.PreviousGrab',[1,[4,'0']]),loop])
+        # Stop a pending music/greeting thread on a green-flag restart.
         reset = make('event_whenflagclicked')
         blocks[reset].update(topLevel=True,x=760,y=40)
         append_after(reset,[setvar('Audio.TitleEnding',[1,[4,'0']]),make('sound_stopallsounds')])
@@ -189,24 +195,22 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
                             for s in t.get('sounds',[])}
         stale_media -= referenced_media
         payload = json.dumps(project,ensure_ascii=False,separators=(',',':')).encode('utf-8')
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.audio.tmp')
+        temporary = sb3_path.with_name(sb3_path.name+'.audio.tmp')
+        try:
+            with zipfile.ZipFile(temporary,'w') as target:
+                for item in source.infolist():
+                    if item.filename == 'project.json': _write_project(target,item,payload)
+                    elif item.filename not in stale_media: _write_project(target,item,source.read(item.filename))
+                for entry,data,_report in records.values():
+                    if entry['md5ext'] not in target.namelist(): target.writestr(entry['md5ext'],data)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            for item, data in entries:
-                if item.filename == 'project.json':
-                    _write_project(target, item, payload)
-                elif item.filename not in stale_media:
-                    _write_project(target, item, data)
-            for entry, data, _report in records.values():
-                if entry['md5ext'] not in target.namelist():
-                    target.writestr(entry['md5ext'], data)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
-    return {key: report for key, (_entry, _data, report) in records.items()}
+        temporary.unlink(missing_ok=True)
+    return {key: report for key,(_entry,_data,report) in records.items()}
 
 
 def inspect_clean_base(path: Path):
@@ -218,7 +222,7 @@ def inspect_clean_base(path: Path):
     if any(items[1] for target in project.get('targets', [])
            for items in target.get('lists', {}).values()):
         raise ValueError('Input BASE is not clean: populated lists found.')
-    stage = next((target for target in project.get('targets', []) if target.get('isStage')), None)
+    stage = next((target for target in project['targets'] if target.get('isStage')), None)
     if stage is None:
         raise ValueError('BASE is missing Stage.')
     preloaded = next((items[1] for items in stage.get('lists', {}).values()
@@ -264,17 +268,19 @@ def add_runtime_lists(sb3_path: Path, payload: dict[str, list],
 
         payload_bytes = json.dumps(project, ensure_ascii=False,
                                    separators=(',', ':')).encode('utf-8')
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.runtime.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.runtime.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as target:
+                for item in source.infolist():
+                    _write_project(target, item, payload_bytes if item.filename == 'project.json'
+                                   else source.read(item.filename))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            for item, data in entries:
-                _write_project(target, item, payload_bytes if item.filename == 'project.json' else data)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def replace_title_background(sb3_path: Path, image: Image.Image):
@@ -302,12 +308,14 @@ def replace_title_background(sb3_path: Path, image: Image.Image):
         costume['bitmapResolution'] = 1
         costume['rotationCenterX'] = 240
         costume['rotationCenterY'] = 180
+        # Share the same ROM PNG with fallback backdrops to avoid transparent flashes during async startup.
         for fallback_name in ('Title Intro Black', 'Plain Sky Fallback'):
             for fallback in stage.get('costumes', []):
                 if fallback.get('name') == fallback_name:
                     fallback.update({'assetId': asset_id, 'md5ext': md5ext,
                                      'dataFormat': 'png', 'bitmapResolution': 1,
                                      'rotationCenterX': 240, 'rotationCenterY': 180})
+        # Start on the ROM backdrop so the scene is visible before async phase broadcasts run.
         stage['currentCostume'] = next(
             index for index, item in enumerate(stage.get('costumes', []))
             if item.get('name') == 'Title Intro Background'
@@ -350,27 +358,27 @@ def replace_title_background(sb3_path: Path, image: Image.Image):
             for asset in target.get('costumes', []) + target.get('sounds', []):
                 if asset.get('md5ext'):
                     referenced.add(asset['md5ext'])
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-        md5ext_in_source = md5ext in {item.filename for item, _ in entries}
-
-    temporary = sb3_path.with_name(sb3_path.name + '.title-background.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.title-background.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as target:
+                for item in source.infolist():
+                    if item.filename not in referenced:
+                        continue
+                    if item.filename == 'project.json':
+                        _write_project(target, item, payload)
+                    elif item.filename == md5ext:
+                        target.writestr(item, image_bytes)
+                    else:
+                        target.writestr(item, source.read(item.filename))
+                if md5ext not in {item.filename for item in source.infolist()}:
+                    target.writestr(md5ext, image_bytes)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            for item, data in entries:
-                if item.filename not in referenced:
-                    continue
-                if item.filename == 'project.json':
-                    _write_project(target, item, payload)
-                elif item.filename == md5ext:
-                    target.writestr(item, image_bytes)
-                else:
-                    target.writestr(item, data)
-            if not md5ext_in_source:
-                target.writestr(md5ext, image_bytes)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def replace_title_effect_assets(sb3_path: Path,
@@ -410,29 +418,30 @@ def replace_title_effect_assets(sb3_path: Path,
                     referenced.add(asset['md5ext'])
         bytes_by_name = {md5ext: image_bytes
                          for md5ext, image_bytes in encoded.values()}
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.title-effects.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.title-effects.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as target:
+                seen = set()
+                for item in source.infolist():
+                    if item.filename not in referenced:
+                        continue
+                    seen.add(item.filename)
+                    if item.filename == 'project.json':
+                        _write_project(target, item, payload)
+                    elif item.filename in bytes_by_name:
+                        target.writestr(item, bytes_by_name[item.filename])
+                    else:
+                        target.writestr(item, source.read(item.filename))
+                for filename, image_bytes in bytes_by_name.items():
+                    if filename not in seen:
+                        target.writestr(filename, image_bytes)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            seen = set()
-            for item, data in entries:
-                if item.filename not in referenced:
-                    continue
-                seen.add(item.filename)
-                if item.filename == 'project.json':
-                    _write_project(target, item, payload)
-                elif item.filename in bytes_by_name:
-                    target.writestr(item, bytes_by_name[item.filename])
-                else:
-                    target.writestr(item, data)
-            for filename, image_bytes in bytes_by_name.items():
-                if filename not in seen:
-                    target.writestr(filename, image_bytes)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def remove_base_notice(sb3_path: Path):
@@ -446,6 +455,8 @@ def remove_base_notice(sb3_path: Path):
         blocks = stage.get('blocks', {})
         for block_id in BASE_NOTICE_BLOCK_IDS:
             blocks.pop(block_id, None)
+        # The distributed BASE currently points its green-flag hat at the
+        # notice's switch-backdrop block. Restore the original clean fallback.
         for block in blocks.values():
             if block.get('next') in BASE_NOTICE_BLOCK_IDS:
                 block['next'] = None
@@ -469,19 +480,21 @@ def remove_base_notice(sb3_path: Path):
                     referenced.add(md5ext)
         payload = json.dumps(project, ensure_ascii=False,
                              separators=(',', ':')).encode('utf-8')
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.notice.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.notice.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as target:
+                for item in source.infolist():
+                    if item.filename not in referenced:
+                        continue
+                    _write_project(target, item, payload if item.filename == 'project.json'
+                                   else source.read(item.filename))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            for item, data in entries:
-                if item.filename not in referenced:
-                    continue
-                _write_project(target, item, payload if item.filename == 'project.json' else data)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def apply_intro_interaction_lighting_fixes(sb3_path: Path):
@@ -505,6 +518,7 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         if controller is None or render is None or hand is None:
             raise ValueError('Required intro sprites are missing; cannot apply fixes.')
 
+        # Match goddard/draw_objects.c: ABS(cursor - grab) < 20 on both axes.
         controller_blocks = controller.get('blocks', {})
         picker_limits = 0
         for block_id in ('tic_titleintro_b_00249', 'tic_titleintro_b_00251'):
@@ -517,6 +531,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             operand[1] = [4, '20']
             picker_limits += 1
 
+        # Move timestamp assignment into the successful-drag branch after hit testing
+        # (reusing the existing block keeps the patch idempotent).
         cb = controller_blocks
         if cb['tic_titleintro_b_00071']['next'] == 'tic_titleintro_b_00222':
             cb['tic_titleintro_b_00071']['next'] = 'tic_titleintro_b_00226'
@@ -529,6 +545,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
                        and cb['tic_titleintro_b_00321']['next'] == 'tic_titleintro_b_00224')):
             raise ValueError('Unrecognized drag update graph.')
 
+        # A background press must not hold the idle animator indefinitely.
+        # Match the selected-grab condition used when entering its drag state.
         idle_condition = 'v13_input_idle_grab_and'
         cb[idle_condition] = {
             'opcode': 'operator_and', 'next': None,
@@ -547,6 +565,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         cb['tic_titleintro_b_00609']['inputs']['OPERAND'] = [2, idle_condition]
         cb['tic_titleintro_b_00610']['parent'] = idle_condition
 
+        # Publish real hand visibility from the hand sprite's show/hide paths
+        # instead of the controller's obsolete LastDragFrame branches.
         if cb['tic_titleintro_b_00339']['next'] == 'tic_titleintro_b_00346':
             cb['tic_titleintro_b_00339']['next'] = 'tic_titleintro_b_00359'
             cb['tic_titleintro_b_00359']['parent'] = 'tic_titleintro_b_00339'
@@ -576,6 +596,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             if following:
                 hb[following]['parent'] = state_id
 
+        # Object.Name does not exist; use Loaded models so the head picks up
+        # its reconstructed outward surface normals.
         render_blocks = render.get('blocks', {})
         normal_item = render_blocks.get('v17_title_normal_nameitem')
         if not normal_item or normal_item.get('opcode') != 'data_itemoflist':
@@ -591,6 +613,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             'fields': {}, 'shadow': False, 'topLevel': False,
         }
 
+        # Gate the red star light with TitleIntro.RedStarVisible so the held
+        # track after frame 660 does not tint the head during idle poses.
         red_set = render_blocks.get('v15_red_dot_set')
         if not red_set or red_set.get('opcode') != 'data_setvariableto':
             raise ValueError('Missing red lighting block in Render.')
@@ -623,6 +647,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         if following:
             render_blocks[following]['parent'] = red_gate
 
+        # Sample the centre of the 128-row shade band (+64) to prevent UVs
+        # from interpolating into the adjacent band above.
         render_blocks['v13_head_shade_center'] = rb('operator_add', 'v15_offset_set',
             {'NUM1':[3,'v15_offset_mul128',[10,'0']], 'NUM2':[1,[4,'64']]})
         render_blocks['v15_offset_set']['inputs']['VALUE'] = [3,'v13_head_shade_center',[10,'0']]
@@ -642,17 +668,20 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         animation_report = apply_animation_fixes(project)
         payload = json.dumps(project, ensure_ascii=False,
                              separators=(',', ':')).encode('utf-8')
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.introfix.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.introfix.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as target:
+                for item in source.infolist():
+                    _write_project(target, item,
+                                   payload if item.filename == 'project.json'
+                                   else source.read(item.filename))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as target:
-            for item, data in entries:
-                _write_project(target, item, payload if item.filename == 'project.json' else data)
         temporary.replace(sb3_path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
     return {
         'animation_grab_sparkles': animation_report,
         'camera_controls': project.get('extensionData', {}).get('v13_goddard_camera', {}),
@@ -685,13 +714,15 @@ def add_asset_models(sb3_path, by_model, restored_models):
             seen.add(name)
             preloaded[1].extend(('+' + name, model))
         payload = json.dumps(project, separators=(',', ':')).encode()
-        entries = [(item, source.read(item.filename)) for item in source.infolist()]
-
-    temporary = sb3_path.with_name(sb3_path.name + '.models.tmp')
+        temporary = sb3_path.with_name(sb3_path.name + '.models.tmp')
+        try:
+            with zipfile.ZipFile(temporary, 'w') as result:
+                for item in source.infolist():
+                    _write_project(result, item, payload if item.filename == 'project.json' else source.read(item.filename))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     try:
-        with zipfile.ZipFile(temporary, 'w') as result:
-            for item, data in entries:
-                _write_project(result, item, payload if item.filename == 'project.json' else data)
         temporary.replace(sb3_path)
     finally:
-        temporary.unlink(missing_ok=True)   
+        temporary.unlink(missing_ok=True)

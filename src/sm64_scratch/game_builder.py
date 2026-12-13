@@ -92,10 +92,13 @@ def replace_costume_assets(sb3_path: Path, assets_by_sprite: dict[str, list[tupl
                 for filename, image_bytes in bytes_by_name.items():
                     if filename not in seen:
                         target.writestr(filename, image_bytes)
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def add_game_models(sb3_path, by_model, restored_models):
@@ -126,6 +129,10 @@ def add_game_models(sb3_path, by_model, restored_models):
             with zipfile.ZipFile(temporary, 'w') as out:
                 for item in source.infolist():
                     _write_project(out, item, payload if item.filename == 'project.json' else source.read(item.filename))
-            temporary.replace(sb3_path)
-        finally:
+        except BaseException:
             temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
