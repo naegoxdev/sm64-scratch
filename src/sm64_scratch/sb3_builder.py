@@ -26,9 +26,7 @@ def sha(data: bytes) -> str:
 
 def _audio_sound_entry(name: str, data: bytes) -> dict:
     """Create the compact Scratch sound record for a generated WAV."""
-    # Scratch validates sound.assetId/md5ext as a 32-character MD5 digest.
-    # The builders use SHA-256 for texture/model reports, but media records
-    # must follow Scratch's own asset naming convention.
+    # Scratch requires a 32-char MD5 digest for media assetId/md5ext (not SHA-256).
     digest = hashlib.md5(data).hexdigest()
     with wave.open(BytesIO(data), 'rb') as wav:
         rate = wav.getframerate()
@@ -110,7 +108,6 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
             return key
 
         def play(key, wait=False):
-            # Real sound-menu shadows follow Scratch's schema and VM format.
             shadow = make('sound_sounds_menu', fields={'SOUND_MENU': [records[key][0]['name'], None]})
             blocks[shadow]['shadow'] = True
             return make('sound_playuntildone' if wait else 'sound_play',
@@ -206,9 +203,13 @@ def add_audio_assets(sb3_path: Path, audio_assets: dict[str, tuple[bytes, dict]]
                     elif item.filename not in stale_media: _write_project(target,item,source.read(item.filename))
                 for entry,data,_report in records.values():
                     if entry['md5ext'] not in target.namelist(): target.writestr(entry['md5ext'],data)
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists(): temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return {key: report for key,(_entry,_data,report) in records.items()}
 
 
@@ -273,10 +274,13 @@ def add_runtime_lists(sb3_path: Path, payload: dict[str, list],
                 for item in source.infolist():
                     _write_project(target, item, payload_bytes if item.filename == 'project.json'
                                    else source.read(item.filename))
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def replace_title_background(sb3_path: Path, image: Image.Image):
@@ -304,24 +308,14 @@ def replace_title_background(sb3_path: Path, image: Image.Image):
         costume['bitmapResolution'] = 1
         costume['rotationCenterX'] = 240
         costume['rotationCenterY'] = 180
-        # BASE keeps the other title backdrops as transparent markers.  The
-        # controller can legitimately visit one of them while the intro is
-        # being initialised (the broadcasts are asynchronous in Scratch), so
-        # point the two safe fallback backdrops at the same ROM image as well.
-        # This does not add an image to the public package: all three names
-        # share the one PNG just reconstructed above.
+        # Share the same ROM PNG with fallback backdrops to avoid transparent flashes during async startup.
         for fallback_name in ('Title Intro Black', 'Plain Sky Fallback'):
             for fallback in stage.get('costumes', []):
                 if fallback.get('name') == fallback_name:
                     fallback.update({'assetId': asset_id, 'md5ext': md5ext,
                                      'dataFormat': 'png', 'bitmapResolution': 1,
                                      'rotationCenterX': 240, 'rotationCenterY': 180})
-        # BASE intentionally starts with a transparent fallback.  The title
-        # controller normally selects the backdrop through broadcasts, but a
-        # clean project can enter the head phase before those asynchronous
-        # transition blocks have run.  Starting on the verified ROM backdrop
-        # keeps the generated project visible and is harmless when the normal
-        # phase switch subsequently runs.
+        # Start on the ROM backdrop so the scene is visible before async phase broadcasts run.
         stage['currentCostume'] = next(
             index for index, item in enumerate(stage.get('costumes', []))
             if item.get('name') == 'Title Intro Background'
@@ -378,10 +372,13 @@ def replace_title_background(sb3_path: Path, image: Image.Image):
                         target.writestr(item, source.read(item.filename))
                 if md5ext not in {item.filename for item in source.infolist()}:
                     target.writestr(md5ext, image_bytes)
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def replace_title_effect_assets(sb3_path: Path,
@@ -438,19 +435,17 @@ def replace_title_effect_assets(sb3_path: Path,
                 for filename, image_bytes in bytes_by_name.items():
                     if filename not in seen:
                         target.writestr(filename, image_bytes)
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def remove_base_notice(sb3_path: Path):
-    """Remove the BASE-only onboarding overlay and restore the blank scene backdrop.
-
-    The warning is a synchronizer safety guard, not part of the user's game
-    logic. A locally rebuilt SB3 has passed the ROM/input checks, so keeping
-    that green-flag script would cover the scene and prevent useful playtests.
-    """
+    """Remove the BASE-only onboarding overlay and restore the blank scene backdrop."""
     with zipfile.ZipFile(sb3_path, 'r') as source:
         project = json.loads(source.read('project.json'))
         stage = next((target for target in project.get('targets', [])
@@ -493,25 +488,17 @@ def remove_base_notice(sb3_path: Path):
                         continue
                     _write_project(target, item, payload if item.filename == 'project.json'
                                    else source.read(item.filename))
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def apply_intro_interaction_lighting_fixes(sb3_path: Path):
-    """Apply the small behavioural fixes that belong to the clean BASE.
-
-    A backdrop click must not start the deformation pass: that pass restores
-    its base vertices and would erase the current facial animation.  Only a
-    successful grab refreshes LastDragFrame.  The hand sprite owns its actual
-    visibility, including its appearance during the opening star reveal.
-    The original Goddard picker accepts both axis distances below 20 units.
-    The title renderer must select the head's ROM-derived surface normals
-    through the actual loaded-model table.  Its former Object.Name lookup
-    referred to a nonexistent list, bypassing the explicit head normal data.
-    Both the white and red star lights contribute, as in the initial SB3.
-    """
+    """Apply the small behavioural fixes that belong to the clean BASE."""
     with zipfile.ZipFile(sb3_path, 'r') as source:
         project = json.loads(source.read('project.json'))
         if project.get('extensionData', {}).get('intro_only_base', {}).get('version') == 1:
@@ -544,10 +531,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             operand[1] = [4, '20']
             picker_limits += 1
 
-        # Move the existing timestamp assignment inside the successful-drag
-        # branch, AFTER hit testing.  A mouse press alone is hand activity, not
-        # a facial deformation.  Reuse the assignment so the patch is stable
-        # when a generated project is processed a second time.
+        # Move timestamp assignment into the successful-drag branch after hit testing
+        # (reusing the existing block keeps the patch idempotent).
         cb = controller_blocks
         if cb['tic_titleintro_b_00071']['next'] == 'tic_titleintro_b_00222':
             cb['tic_titleintro_b_00071']['next'] = 'tic_titleintro_b_00226'
@@ -580,11 +565,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         cb['tic_titleintro_b_00609']['inputs']['OPERAND'] = [2, idle_condition]
         cb['tic_titleintro_b_00610']['parent'] = idle_condition
 
-        # The controller used LastDragFrame for visibility, while the actual
-        # hand has its own mouse-activity timer.  These disagree at startup
-        # (visible hand, silent appearance) and whenever the mouse merely moves.
-        # Remove the obsolete visibility branches and publish the real state
-        # from the sprite's show/hide paths instead.
+        # Publish real hand visibility from the hand sprite's show/hide paths
+        # instead of the controller's obsolete LastDragFrame branches.
         if cb['tic_titleintro_b_00339']['next'] == 'tic_titleintro_b_00346':
             cb['tic_titleintro_b_00339']['next'] = 'tic_titleintro_b_00359'
             cb['tic_titleintro_b_00359']['parent'] = 'tic_titleintro_b_00339'
@@ -614,9 +596,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             if following:
                 hb[following]['parent'] = state_id
 
-        # Object.Name is not a defined list in this engine.  Use the same
-        # loaded-model lookup as the title shade selector so the head uses
-        # its explicitly reconstructed outward surface normals.
+        # Object.Name does not exist; use Loaded models so the head picks up
+        # its reconstructed outward surface normals.
         render_blocks = render.get('blocks', {})
         normal_item = render_blocks.get('v17_title_normal_nameitem')
         if not normal_item or normal_item.get('opcode') != 'data_itemoflist':
@@ -632,11 +613,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
             'fields': {}, 'shadow': False, 'topLevel': False,
         }
 
-        # Keep the red star contribution during its visible passes. The
-        # Scratch intro holds its light tracks after frame 660, unlike the C
-        # animation: leaving that held red direction active tinted unrelated
-        # brow/cheek surfaces during idle poses. Gate that project adaptation
-        # with the same ROM-derived visibility track used by the red sprite.
+        # Gate the red star light with TitleIntro.RedStarVisible so the held
+        # track after frame 660 does not tint the head during idle poses.
         red_set = render_blocks.get('v15_red_dot_set')
         if not red_set or red_set.get('opcode') != 'data_setvariableto':
             raise ValueError('Missing red lighting block in Render.')
@@ -669,10 +647,8 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
         if following:
             render_blocks[following]['parent'] = red_gate
 
-        # Constant UVs at the first row of a shade band can interpolate just
-        # below that boundary in the software rasterizer, sampling the red
-        # page above it. Use the centre of the uniform 128-row band instead.
-        # This changes no palette colour or light intensity.
+        # Sample the centre of the 128-row shade band (+64) to prevent UVs
+        # from interpolating into the adjacent band above.
         render_blocks['v13_head_shade_center'] = rb('operator_add', 'v15_offset_set',
             {'NUM1':[3,'v15_offset_mul128',[10,'0']], 'NUM2':[1,[4,'64']]})
         render_blocks['v15_offset_set']['inputs']['VALUE'] = [3,'v13_head_shade_center',[10,'0']]
@@ -699,10 +675,13 @@ def apply_intro_interaction_lighting_fixes(sb3_path: Path):
                     _write_project(target, item,
                                    payload if item.filename == 'project.json'
                                    else source.read(item.filename))
-            temporary.replace(sb3_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return {
         'animation_grab_sparkles': animation_report,
         'camera_controls': project.get('extensionData', {}).get('v13_goddard_camera', {}),
@@ -740,6 +719,10 @@ def add_asset_models(sb3_path, by_model, restored_models):
             with zipfile.ZipFile(temporary, 'w') as result:
                 for item in source.infolist():
                     _write_project(result, item, payload if item.filename == 'project.json' else source.read(item.filename))
-            temporary.replace(sb3_path)
-        finally:
+        except BaseException:
             temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(sb3_path)
+    finally:
+        temporary.unlink(missing_ok=True)

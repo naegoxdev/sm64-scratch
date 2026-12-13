@@ -734,7 +734,11 @@ def patch_file(path: Path):
                 for item in source.infolist():
                     output.writestr(item,json.dumps(project,ensure_ascii=False,separators=(',',':')).encode()
                                     if item.filename=='project.json' else source.read(item.filename))
-            temporary.replace(path)
-        finally:
+        except BaseException:
             temporary.unlink(missing_ok=True)
+            raise
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return result
